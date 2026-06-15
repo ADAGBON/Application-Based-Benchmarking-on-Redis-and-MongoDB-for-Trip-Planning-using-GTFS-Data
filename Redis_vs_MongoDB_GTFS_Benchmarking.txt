@@ -1,0 +1,393 @@
+Application-Based Benchmarking: Redis vs MongoDB for GTFS Trip Planning
+========================================================================
+
+
+1. INTRODUCTION TO GTFS DATA
+------------------------------
+
+What is GTFS data?
+
+GTFS (General Transit Feed Specification) is an open standard format defined by Google for publishing
+public transportation schedules and geographic data. It is a collection of CSV files (packed as a .zip)
+that transit agencies use to share their data with developers and trip planning apps like Google Maps.
+
+A standard GTFS feed contains these core files:
+
+  File              | Contents
+  ------------------|------------------------------------------------------
+  agency.txt        | Transit agency name, URL, timezone
+  routes.txt        | Bus/rail/ferry lines and their types
+  trips.txt         | Individual runs of a route (e.g., "Route 1, 8AM run")
+  stops.txt         | Physical stop locations (lat/lon, name, ID)
+  stop_times.txt    | Arrival/departure times per stop per trip
+  calendar.txt      | Service days (weekdays, weekends)
+  shapes.txt        | GPS coordinates drawing the path of a route
+  fare_rules.txt    | Pricing information
+
+How is GTFS used for trip planning?
+
+A trip planner uses GTFS to answer queries like: "How do I get from Stop A to Stop B by 9:00 AM?"
+The engine:
+  1. Loads stops.txt to find candidate stops near the user's origin and destination.
+  2. Queries stop_times.txt to find trips that serve those stops within a time window.
+  3. Joins with trips.txt and calendar.txt to confirm the trip runs today.
+  4. Returns the itinerary with transfer options and fare.
+
+
+2. OVERVIEW OF REDIS AND MONGODB
+----------------------------------
+
+How do they differ from SQL databases?
+
+Traditional SQL databases (PostgreSQL, MySQL) use rigid, predefined schemas and store data in rows
+and tables. Joins are powerful but expensive at scale. NoSQL databases trade some relational
+capability for flexibility and speed.
+
+  Feature         | SQL            | Redis                  | MongoDB
+  ----------------|----------------|------------------------|---------------------------
+  Data model      | Tables/rows    | Key-value (in-memory)  | Documents (BSON/JSON)
+  Schema          | Fixed          | Schema-less            | Schema-less
+  Query language  | SQL            | Commands (GET, SET...)  | MQL (find, aggregate)
+  Storage         | Disk           | RAM (primary)          | Disk
+  Relationships   | Joins          | Manual                 | Embedded docs / $lookup
+
+Key features of Redis:
+  - In-memory storage: sub-millisecond read/write latency.
+  - Rich data structures: strings, hashes, lists, sets, sorted sets, streams, geospatial indexes.
+  - TTL support: entries can auto-expire (great for caches and sessions).
+  - Pub/Sub: real-time messaging.
+  - Persistence options: RDB snapshots or AOF (append-only file) for durability.
+  - Lua scripting: atomic multi-step operations.
+
+Key features of MongoDB:
+  - Document model: stores nested JSON-like BSON documents, which map naturally to app objects.
+  - Rich query language: filtering, projection, sorting, aggregation pipelines.
+  - Horizontal scaling: built-in sharding across multiple nodes.
+  - Geospatial indexing: 2dsphere indexes for proximity queries.
+  - Full-text search: Atlas Search (Lucene-based) or basic $text index.
+  - Transactions: ACID multi-document transactions since v4.0.
+
+
+3. BENCHMARKING CRITERIA
+--------------------------
+
+What criteria to use:
+
+  Criterion                        | Why It Matters for GTFS
+  ---------------------------------|---------------------------------------------
+  Write throughput (records/sec)   | GTFS feeds are large; ingestion speed matters
+  Read latency (ms)                | User-facing queries must be fast (< 200ms)
+  Query complexity support         | Trip planning requires multi-field filtering
+  Memory/disk usage                | stop_times.txt can have millions of rows
+  Index performance                | Geospatial and time-range indexes are critical
+  Scalability under concurrency    | Multiple users querying simultaneously
+  Ease of modeling                 | How naturally the data fits the database model
+
+Why benchmark in application-based scenarios?
+
+Synthetic benchmarks (like YCSB) measure raw throughput in isolation. Application-based
+benchmarking measures performance under real workloads -- the actual queries your app will run,
+with realistic data distributions. A database might win on raw inserts but lose on the specific
+range + geo query your app needs most.
+
+
+4. DATA INGESTION AND STORAGE
+-------------------------------
+
+Ingesting GTFS into Redis:
+
+GTFS data is relational, so it must be denormalized before storing in Redis. The typical pattern
+is to flatten each entity into a hash and use sorted sets for time-range queries.
+
+  import redis
+  import csv
+
+  r = redis.Redis(host='localhost', port=6379, decode_responses=True)
+
+  # Store each stop as a Redis Hash
+  with open('stops.txt') as f:
+      for row in csv.DictReader(f):
+          r.hset(f"stop:{row['stop_id']}", mapping={
+              'stop_name': row['stop_name'],
+              'stop_lat':  row['stop_lat'],
+              'stop_lon':  row['stop_lon']
+          })
+          r.geoadd('stops:geo', (
+              float(row['stop_lon']),
+              float(row['stop_lat']),
+              row['stop_id']
+          ))
+
+  # Store stop_times in a sorted set (score = departure time in seconds)
+  with open('stop_times.txt') as f:
+      for row in csv.DictReader(f):
+          h, m, s = row['departure_time'].split(':')
+          score = int(h) * 3600 + int(m) * 60 + int(s)
+          r.zadd(f"stop:{row['stop_id']}:departures", {
+              f"{row['trip_id']}:{row['stop_sequence']}": score
+          })
+
+Ingesting GTFS into MongoDB:
+
+MongoDB's document model fits GTFS more naturally. You can embed related data or keep it
+normalized with references.
+
+  from pymongo import MongoClient, GEOSPHERE
+  import csv
+
+  client = MongoClient('mongodb://localhost:27017/')
+  db = client['gtfs']
+
+  stops_col     = db['stops']
+  stoptimes_col = db['stop_times']
+
+  stops = []
+  with open('stops.txt') as f:
+      for row in csv.DictReader(f):
+          stops.append({
+              'stop_id':   row['stop_id'],
+              'stop_name': row['stop_name'],
+              'location': {
+                  'type': 'Point',
+                  'coordinates': [float(row['stop_lon']), float(row['stop_lat'])]
+              }
+          })
+  stops_col.insert_many(stops)
+  stops_col.create_index([('location', GEOSPHERE)])
+  stops_col.create_index('stop_id')
+
+  times = []
+  with open('stop_times.txt') as f:
+      for row in csv.DictReader(f):
+          times.append({
+              'trip_id':        row['trip_id'],
+              'stop_id':        row['stop_id'],
+              'arrival_time':   row['arrival_time'],
+              'departure_time': row['departure_time'],
+              'stop_sequence':  int(row['stop_sequence'])
+          })
+  stoptimes_col.insert_many(times)
+  stoptimes_col.create_index([('stop_id', 1), ('departure_time', 1)])
+
+Storage comparison:
+
+  Aspect             | Redis                          | MongoDB
+  -------------------|--------------------------------|--------------------------------
+  Primary storage    | RAM                            | Disk (with RAM cache)
+  Data format        | Flat key-value / typed structs | Nested BSON documents
+  Denormalization    | Required (no joins)            | Optional (embed or reference)
+  Index types        | Sorted sets, geo (GEOADD)      | B-tree, geospatial, text, compound
+  Data size limit    | Bound by available RAM         | Effectively unlimited (disk)
+
+
+5. QUERY PERFORMANCE
+----------------------
+
+Redis queries for trip planning:
+
+  # Find stops within 500m of user location (geo query)
+  nearby = r.georadius('stops:geo', user_lon, user_lat, 500, unit='m', withcoord=True)
+
+  # Find next departures from a stop after a given time
+  min_score  = current_time_in_seconds
+  departures = r.zrangebyscore(f"stop:{stop_id}:departures", min_score, min_score + 3600)
+
+  # Retrieve stop details (hash lookup -- O(1))
+  stop_info = r.hgetall(f"stop:{stop_id}")
+
+MongoDB queries for trip planning:
+
+  # Find stops within 500m of user location
+  nearby_stops = stops_col.find({
+      'location': {
+          '$near': {
+              '$geometry': {'type': 'Point', 'coordinates': [user_lon, user_lat]},
+              '$maxDistance': 500
+          }
+      }
+  })
+
+  # Find next departures from a stop in the next hour
+  next_departures = stoptimes_col.find({
+      'stop_id': stop_id,
+      'departure_time': {'$gte': '08:00:00', '$lte': '09:00:00'}
+  }).sort('departure_time', 1).limit(10)
+
+  # Aggregation pipeline: trips serving two stops (transfer detection)
+  pipeline = [
+      {'$match': {'stop_id': {'$in': [origin_stop, dest_stop]}}},
+      {'$group': {'_id': '$trip_id', 'stop_count': {'$sum': 1}}},
+      {'$match': {'stop_count': 2}}
+  ]
+  common_trips = list(stoptimes_col.aggregate(pipeline))
+
+Performance comparison on typical queries:
+
+  Query Type                      | Redis         | MongoDB
+  --------------------------------|---------------|------------------
+  Point lookup by key             | ~0.1ms (O(1)) | ~1-5ms (index)
+  Geo proximity search            | ~1-2ms        | ~2-10ms
+  Time-range departure scan       | ~0.5ms        | ~5-20ms
+  Multi-stop join (transfers)     | Complex/manual| Native aggregation
+  Full-text stop name search      | Not native    | $text / Atlas Search
+
+
+6. SCALABILITY AND EFFICIENCY
+-------------------------------
+
+Redis scalability:
+  - Redis Cluster partitions data across up to 1000 nodes using hash slots.
+  - Limitation: all data must fit in aggregate RAM. A full GTFS feed for a large city can have
+    10M+ stop_time records -- at ~200 bytes each, that is ~2GB just for stop_times. Manageable,
+    but expensive at scale.
+  - Best for: hot-path caches, session data, real-time tracking overlaid on pre-computed routes.
+
+MongoDB scalability:
+  - Sharding distributes collections across shards automatically based on a shard key
+    (e.g., trip_id or stop_id).
+  - Disk-based: a 10M-row stop_times collection costs disk space, not RAM.
+  - Handles datasets far beyond what Redis can hold economically.
+
+Recommended architecture for large-scale:
+
+  User request
+       |
+       v
+  [Redis Cache]  <---- miss ---->  [MongoDB primary store]
+  (hot routes,                      (full GTFS, complex
+   recent searches,                  aggregation queries,
+   geospatial index)                 historical data)
+
+
+7. PRACTICAL APPLICATION: SIMPLE TRIP PLANNER
+-----------------------------------------------
+
+Design: MongoDB-backed trip planning API
+
+The application answers: "What buses can take me from stop A to stop B today?"
+
+Project structure:
+  project/
+  |-- app.py          (Flask REST API)
+  |-- db.py           (MongoDB connection and helpers)
+  |-- ingest.py       (GTFS CSV to MongoDB loader)
+  |-- requirements.txt
+
+requirements.txt:
+  flask
+  pymongo
+
+db.py:
+  from pymongo import MongoClient, GEOSPHERE, ASCENDING
+
+  client = MongoClient('mongodb://localhost:27017/')
+  db = client['gtfs_planner']
+
+  def setup_indexes():
+      db.stops.create_index([('location', GEOSPHERE)])
+      db.stops.create_index('stop_id', unique=True)
+      db.stop_times.create_index([('stop_id', ASCENDING), ('departure_time', ASCENDING)])
+      db.stop_times.create_index('trip_id')
+      db.trips.create_index('trip_id', unique=True)
+      db.calendar.create_index('service_id')
+
+app.py:
+  from flask import Flask, request, jsonify
+  from db import db
+
+  app = Flask(__name__)
+
+  @app.route('/plan', methods=['GET'])
+  def plan_trip():
+      origin   = request.args.get('origin_stop')
+      dest     = request.args.get('dest_stop')
+      dep_time = request.args.get('time', '08:00:00')
+
+      origin_trips = db.stop_times.find(
+          {'stop_id': origin, 'departure_time': {'$gte': dep_time}},
+          {'trip_id': 1, 'departure_time': 1}
+      ).sort('departure_time', 1)
+
+      origin_trip_ids = [t['trip_id'] for t in origin_trips]
+
+      connecting = db.stop_times.find(
+          {'trip_id': {'$in': origin_trip_ids}, 'stop_id': dest}
+      )
+
+      results = []
+      for rec in connecting:
+          trip = db.trips.find_one({'trip_id': rec['trip_id']}, {'route_id': 1})
+          results.append({
+              'trip_id':         rec['trip_id'],
+              'route_id':        trip.get('route_id') if trip else None,
+              'arrives_at_dest': rec['arrival_time']
+          })
+
+      return jsonify({'connections': results[:10]})
+
+
+  @app.route('/stops/nearby', methods=['GET'])
+  def nearby_stops():
+      lon    = float(request.args.get('lon'))
+      lat    = float(request.args.get('lat'))
+      radius = int(request.args.get('radius', 500))
+
+      stops = db.stops.find({
+          'location': {
+              '$near': {
+                  '$geometry': {'type': 'Point', 'coordinates': [lon, lat]},
+                  '$maxDistance': radius
+              }
+          }
+      }).limit(20)
+
+      return jsonify({'stops': [
+          {'stop_id': s['stop_id'], 'stop_name': s['stop_name']} for s in stops
+      ]})
+
+
+  if __name__ == '__main__':
+      from db import setup_indexes
+      setup_indexes()
+      app.run(debug=True)
+
+Implementation steps:
+  1. Download a GTFS feed from a transit agency or transitfeeds.com.
+  2. Run ingest.py to load all CSV files into MongoDB collections.
+  3. setup_indexes() creates the geospatial and compound indexes.
+  4. Start Flask: python app.py
+  5. Query: GET /plan?origin_stop=1234&dest_stop=5678&time=08:30:00
+  6. Query: GET /stops/nearby?lat=40.7128&lon=-74.0060&radius=300
+
+
+8. CONCLUSION
+--------------
+
+Advantages and disadvantages:
+
+  Database  | Advantages                                      | Disadvantages
+  ----------|-------------------------------------------------|----------------------------------
+  Redis     | Ultra-low latency, built-in geo, TTL caching,  | RAM-bound (expensive at scale),
+            | simple key lookups                              | manual denormalization, no joins
+  MongoDB   | Rich queries, document model fits GTFS         | Higher latency than Redis,
+            | naturally, unlimited disk scale, aggregation   | more complex sharding setup
+
+Recommendation:
+
+For a production GTFS trip planning application, MongoDB is the primary store and Redis is the
+caching layer:
+
+  - MongoDB holds the full GTFS dataset. Its document model, geospatial indexes, and aggregation
+    pipeline handle the complex multi-collection queries trip planning requires naturally and at
+    a scale beyond what RAM can afford.
+
+  - Redis sits in front of MongoDB caching the results of expensive queries (e.g., "routes from
+    stop 1234 for the next 2 hours") with a short TTL (e.g., 60 seconds). This keeps user-facing
+    latency sub-millisecond for repeated or popular queries.
+
+This hybrid architecture gives you MongoDB's expressiveness and scalability combined with Redis's
+speed. Neither database alone is optimal; together they cover each other's weaknesses.
+
+========================================================================
+End of document
+========================================================================
